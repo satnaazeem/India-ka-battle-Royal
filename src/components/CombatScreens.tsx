@@ -107,6 +107,7 @@ export function CombatHud({
   onTogglePause,
   onToggleMute,
   onMobileMove,
+  onLookDelta,
 }: {
   hud: HudSnapshot;
   settings: HudSettings;
@@ -127,27 +128,17 @@ export function CombatHud({
   onTogglePause: () => void;
   onToggleMute: () => void;
   onMobileMove: (x: number, y: number) => void;
+  onLookDelta: (dx: number, dy: number) => void;
 }) {
   const activeWeapon = hud.weapons[hud.activeSlot];
   const activeDef = WEAPON_MAP[activeWeapon.weaponId];
   const joyRef = useRef<HTMLDivElement | null>(null);
   const [joyKnob, setJoyKnob] = useState({ x: 0, y: 0 });
   const joyActive = useRef(false);
+  const joyPointerId = useRef<number | null>(null);
+  const lookPointerId = useRef<number | null>(null);
+  const lookLastPos = useRef({ x: 0, y: 0 });
 
-  const handleJoyStart = (e: React.PointerEvent) => {
-    joyActive.current = true;
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    updateJoy(e.clientX, e.clientY);
-  };
-  const handleJoyMove = (e: React.PointerEvent) => {
-    if (!joyActive.current) return;
-    updateJoy(e.clientX, e.clientY);
-  };
-  const handleJoyEnd = () => {
-    joyActive.current = false;
-    setJoyKnob({ x: 0, y: 0 });
-    onMobileMove(0, 0);
-  };
   const updateJoy = (cx: number, cy: number) => {
     const el = joyRef.current;
     if (!el) return;
@@ -164,11 +155,90 @@ export function CombatHud({
     onMobileMove(dx / maxR, dy / maxR);
   };
 
+  const resetJoy = (el?: HTMLElement | null) => {
+    const pid = joyPointerId.current;
+    if (el && pid !== null) {
+      try {
+        if (el.hasPointerCapture?.(pid)) el.releasePointerCapture(pid);
+      } catch {
+        // Ignore browsers that already released capture
+      }
+    }
+    joyActive.current = false;
+    joyPointerId.current = null;
+    setJoyKnob({ x: 0, y: 0 });
+    onMobileMove(0, 0);
+  };
+
+  const handleJoyStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    joyActive.current = true;
+    joyPointerId.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Synthetic or inactive pointer ID; window move/up fallback still tracks drag
+    }
+    updateJoy(e.clientX, e.clientY);
+
+    const onWinMove = (ev: PointerEvent) => {
+      if (!joyActive.current) return;
+      if (joyPointerId.current !== null && ev.pointerId !== joyPointerId.current) return;
+      updateJoy(ev.clientX, ev.clientY);
+    };
+    const onWinEnd = (ev: PointerEvent) => {
+      if (joyPointerId.current !== null && ev.pointerId !== joyPointerId.current) return;
+      window.removeEventListener('pointermove', onWinMove);
+      window.removeEventListener('pointerup', onWinEnd);
+      window.removeEventListener('pointercancel', onWinEnd);
+      resetJoy(joyRef.current);
+    };
+    window.addEventListener('pointermove', onWinMove);
+    window.addEventListener('pointerup', onWinEnd);
+    window.addEventListener('pointercancel', onWinEnd);
+  };
+  const handleJoyMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!joyActive.current) return;
+    if (joyPointerId.current !== null && e.pointerId !== joyPointerId.current) return;
+    updateJoy(e.clientX, e.clientY);
+  };
+  const handleJoyEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (joyPointerId.current !== null && e.pointerId !== joyPointerId.current) return;
+    resetJoy(e.currentTarget);
+  };
+
+  const handleLookStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    lookPointerId.current = e.pointerId;
+    lookLastPos.current = { x: e.clientX, y: e.clientY };
+    const onWinMove = (ev: PointerEvent) => {
+      if (lookPointerId.current === null || ev.pointerId !== lookPointerId.current) return;
+      const dx = ev.clientX - lookLastPos.current.x;
+      const dy = ev.clientY - lookLastPos.current.y;
+      lookLastPos.current = { x: ev.clientX, y: ev.clientY };
+      onLookDelta(dx, dy);
+    };
+    const onWinEnd = (ev: PointerEvent) => {
+      if (lookPointerId.current !== null && ev.pointerId !== lookPointerId.current) return;
+      window.removeEventListener('pointermove', onWinMove);
+      window.removeEventListener('pointerup', onWinEnd);
+      window.removeEventListener('pointercancel', onWinEnd);
+      lookPointerId.current = null;
+    };
+    window.addEventListener('pointermove', onWinMove);
+    window.addEventListener('pointerup', onWinEnd);
+    window.addEventListener('pointercancel', onWinEnd);
+  };
+
   const directions = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
   const dirIndex = Math.round(hud.yawDeg / 45) % 8;
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-3 sm:p-4">
+      {/* Right-half transparent multi-touch look pad (never blocks buttons or left joystick) */}
+      <div
+        onPointerDown={handleLookStart}
+        aria-label="Camera look area"
+        className="pointer-events-auto fixed top-0 right-0 bottom-0 left-[38%] z-0 touch-none"
+      />
       {/* Peripheral storm / hurt vignette */}
       {hud.hurtFlash > 0.02 && (
         <div
@@ -185,7 +255,7 @@ export function CombatHud({
       )}
 
       {/* Top row: Minimap left, Compass center, Alive/Kills/Utility right */}
-      <div className="flex items-start justify-between gap-3">
+      <div className="relative z-30 flex items-start justify-between gap-3">
         <div className="pointer-events-auto flex flex-col items-start gap-2">
           <MinimapCircle
             playerX={hud.playerX}
@@ -518,6 +588,7 @@ export function CombatHud({
               onPointerDown={onFireDown}
               onPointerUp={onFireUp}
               onPointerLeave={onFireUp}
+              onPointerCancel={onFireUp}
               aria-label="Fire weapon"
               className="pointer-events-auto gold-btn rounded-full w-16 h-16 font-display text-lg font-extrabold tracking-wider flex items-center justify-center cursor-pointer active:scale-95"
             >

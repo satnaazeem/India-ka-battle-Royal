@@ -20,9 +20,21 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
+    touch-action: none;
+    overscroll-behavior: none;
     font-family: "DM Sans", system-ui, sans-serif;
     background-color: #26160f;
     color: var(--cream);
+  }
+}
+
+.portrait-rotate-gate {
+  display: none;
+}
+
+@media (max-width: 900px) and (orientation: portrait) {
+  .portrait-rotate-gate {
+    display: flex;
   }
 }
 

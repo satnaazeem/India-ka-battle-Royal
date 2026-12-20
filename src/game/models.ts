@@ -15,6 +15,75 @@ export interface AnimatedRig<TAnim extends string> {
 const gltfLoader = new GLTFLoader();
 
 /**
+ * Parses a local GLB ArrayBuffer into an AnimatedRig bound with AnimationMixer.
+ */
+export function parseGlbBuffer<TAnim extends string>(
+  buffer: ArrayBuffer,
+  animNames: TAnim[],
+  targetHeight: number,
+  faceBack = false
+): Promise<AnimatedRig<TAnim>> {
+  return new Promise((resolve, reject) => {
+    gltfLoader.parse(
+      buffer.slice(0),
+      '',
+      (gltf) => {
+        const root = new THREE.Group();
+        const model = gltf.scene;
+        const box = new THREE.Box3().setFromObject(model);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        const maxDim = Math.max(0.01, size.y);
+        const scale = targetHeight / maxDim;
+        model.scale.setScalar(scale);
+        model.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+        if (faceBack) model.rotation.y = Math.PI;
+        model.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) {
+            obj.castShadow = true;
+            obj.receiveShadow = true;
+          }
+        });
+        root.add(model);
+
+        const mixer = new THREE.AnimationMixer(model);
+        const actions = {} as Record<TAnim, THREE.AnimationAction>;
+        const lowerClips = gltf.animations.map((c) => ({ clip: c, low: c.name.toLowerCase() }));
+        animNames.forEach((name, idx) => {
+          const target = name.toLowerCase();
+          const matched =
+            lowerClips.find((c) => c.low === target)?.clip ??
+            lowerClips.find((c) => c.low.includes(target))?.clip ??
+            gltf.animations[idx] ??
+            gltf.animations[0];
+          if (matched) {
+            actions[name] = mixer.clipAction(matched);
+          }
+        });
+        let current: TAnim = animNames[0];
+        if (actions[current]) actions[current].play();
+        resolve({
+          root,
+          mixer,
+          actions,
+          current,
+          play: (name, fade = 0.2) => {
+            const next = actions[name];
+            if (!next) return;
+            if (current === name && next.isRunning()) return;
+            const prev = actions[current];
+            current = name;
+            next.reset().setEffectiveWeight(1).fadeIn(fade).play();
+            if (prev && prev !== next) prev.fadeOut(fade);
+          },
+        });
+      },
+      (err) => reject(err)
+    );
+  });
+}
+
+/**
  * Optional local GLB loader for user-dropped .glb hero or weapon files.
  * Default boot uses zero-404 procedural composite rigs with identical AnimationClip names.
  */
@@ -23,68 +92,7 @@ export function parseGlbFromFile<TAnim extends string>(
   animNames: TAnim[],
   targetHeight: number
 ): Promise<AnimatedRig<TAnim>> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const buffer = reader.result;
-      if (!(buffer instanceof ArrayBuffer)) {
-        reject(new Error('Invalid GLB buffer'));
-        return;
-      }
-      gltfLoader.parse(
-        buffer,
-        '',
-        (gltf) => {
-          const root = new THREE.Group();
-          const model = gltf.scene;
-          const box = new THREE.Box3().setFromObject(model);
-          const size = box.getSize(new THREE.Vector3());
-          const center = box.getCenter(new THREE.Vector3());
-          const scale = targetHeight / Math.max(0.01, size.y);
-          model.scale.setScalar(scale);
-          model.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
-          model.traverse((obj) => {
-            if ((obj as THREE.Mesh).isMesh) {
-              obj.castShadow = true;
-              obj.receiveShadow = true;
-            }
-          });
-          root.add(model);
-
-          const mixer = new THREE.AnimationMixer(model);
-          const actions = {} as Record<TAnim, THREE.AnimationAction>;
-          animNames.forEach((name, idx) => {
-            const clip =
-              THREE.AnimationClip.findByName(gltf.animations, name) ??
-              gltf.animations[idx] ??
-              gltf.animations[0];
-            if (clip) {
-              actions[name] = mixer.clipAction(clip);
-            }
-          });
-          const first = animNames[0];
-          if (actions[first]) actions[first].play();
-          resolve({
-            root,
-            mixer,
-            actions,
-            current: first,
-            play: (name, fade = 0.2) => {
-              const next = actions[name];
-              if (!next) return;
-              Object.values(actions).forEach((a) => {
-                if (a && a !== next) (a as THREE.AnimationAction).fadeOut(fade);
-              });
-              next.reset().fadeIn(fade).play();
-            },
-          });
-        },
-        (err) => reject(err)
-      );
-    };
-    reader.onerror = () => reject(reader.error);
-    reader.readAsArrayBuffer(file);
-  });
+  return file.arrayBuffer().then((buf) => parseGlbBuffer<TAnim>(buf, animNames, targetHeight));
 }
 
 function qTrack(name: string, times: number[], eulers: [number, number, number][]): THREE.QuaternionKeyframeTrack {

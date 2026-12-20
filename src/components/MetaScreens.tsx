@@ -327,12 +327,14 @@ export function RosterScreen({
   onUnlockHero,
   onBack,
   onUploadGlb,
+  glbNote,
 }: {
   save: PlayerSaveData;
   onSelectHero: (id: string) => void;
   onUnlockHero: (id: string) => void;
   onBack: () => void;
-  onUploadGlb: (file: File) => void;
+  onUploadGlb: (files: FileList) => void;
+  glbNote?: string;
 }) {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const selected = getCharacterById(save.selectedCharacterId);
@@ -426,10 +428,13 @@ export function RosterScreen({
             ref={fileRef}
             type="file"
             accept=".glb,.gltf"
+            multiple
             className="hidden"
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) onUploadGlb(f);
+              if (e.target.files && e.target.files.length > 0) {
+                onUploadGlb(e.target.files);
+                e.target.value = '';
+              }
             }}
           />
           <button
@@ -437,8 +442,9 @@ export function RosterScreen({
             onClick={() => fileRef.current?.click()}
             className="w-full rounded-lg border border-[#CFA055]/35 bg-[#24130B]/70 py-2 text-[11px] font-semibold text-[#FDF3D5]/80 hover:text-[#CFA055] flex items-center justify-center gap-1.5 cursor-pointer"
           >
-            <Upload className="w-3.5 h-3.5" /> Import Local Hero GLB
+            <Upload className="w-3.5 h-3.5" /> Import Your GLB Files (Multi)
           </button>
+          {glbNote && <div className="text-[10px] text-[#F5CE7A] text-center">{glbNote}</div>}
         </div>
       </div>
     </div>
@@ -507,6 +513,7 @@ export function ArmoryScreen({
   onEquipSlot,
   onBack,
   onUploadGlb,
+  glbNote,
 }: {
   equippedWeapons: [WeaponId, WeaponId];
   activeWeaponId: WeaponId;
@@ -515,7 +522,8 @@ export function ArmoryScreen({
   onPlayAnim: (anim: WeaponAnimId) => void;
   onEquipSlot: (slot: 0 | 1, id: WeaponId) => void;
   onBack: () => void;
-  onUploadGlb: (file: File) => void;
+  onUploadGlb: (files: FileList) => void;
+  glbNote?: string;
 }) {
   const def = WEAPON_MAP[activeWeaponId];
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -628,10 +636,13 @@ export function ArmoryScreen({
             ref={fileRef}
             type="file"
             accept=".glb,.gltf"
+            multiple
             className="hidden"
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) onUploadGlb(f);
+              if (e.target.files && e.target.files.length > 0) {
+                onUploadGlb(e.target.files);
+                e.target.value = '';
+              }
             }}
           />
           <button
@@ -639,8 +650,9 @@ export function ArmoryScreen({
             onClick={() => fileRef.current?.click()}
             className="w-full rounded-lg border border-[#CFA055]/35 bg-[#24130B]/70 py-2 text-[11px] font-semibold text-[#FDF3D5]/80 hover:text-[#CFA055] flex items-center justify-center gap-1.5 cursor-pointer"
           >
-            <Upload className="w-3.5 h-3.5" /> Import Local Weapon GLB
+            <Upload className="w-3.5 h-3.5" /> Import Your GLB Files (Multi)
           </button>
+          {glbNote && <div className="text-[10px] text-[#F5CE7A] text-center">{glbNote}</div>}
         </div>
       </div>
     </div>
@@ -652,11 +664,15 @@ export function SettingsModal({
   onChange,
   onClose,
   onResetSave,
+  onClearGlbs,
+  customGlbCount = 0,
 }: {
   settings: HudSettings;
   onChange: (next: HudSettings) => void;
   onClose: () => void;
   onResetSave: () => void;
+  onClearGlbs?: () => void;
+  customGlbCount?: number;
 }) {
   const [tab, setTab] = useState<'controls' | 'audio' | 'hud'>('controls');
   const set = <K extends keyof HudSettings>(k: K, v: HudSettings[K]) => onChange({ ...settings, [k]: v });
@@ -800,13 +816,24 @@ export function SettingsModal({
                 {settings.showFpsPing ? 'ON' : 'OFF'}
               </span>
             </button>
-            <button
-              type="button"
-              onClick={onResetSave}
-              className="rounded-xl border border-[#E35D3A]/60 px-4 py-2 text-xs font-bold text-[#FF9B7D] hover:bg-[#E35D3A]/20 cursor-pointer"
-            >
-              Reset Local Progress
-            </button>
+            <div className="flex flex-wrap gap-2">
+              {onClearGlbs && (
+                <button
+                  type="button"
+                  onClick={onClearGlbs}
+                  className="rounded-xl border border-[#CFA055]/50 px-4 py-2 text-xs font-bold text-[#F5CE7A] hover:bg-[#CFA055]/15 cursor-pointer"
+                >
+                  Clear Custom GLBs ({customGlbCount})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onResetSave}
+                className="rounded-xl border border-[#E35D3A]/60 px-4 py-2 text-xs font-bold text-[#FF9B7D] hover:bg-[#E35D3A]/20 cursor-pointer"
+              >
+                Reset Local Progress
+              </button>
+            </div>
           </div>
         )}
 

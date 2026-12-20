@@ -1,0 +1,10 @@
+{
+  "name": "ISLAND ROYALE",
+  "short_name": "IslandRoyale",
+  "description": "Sunlit 3D voxel Battle Royale with animated heroes, tactical weapons, smart bots, vehicles, and a shrinking golden safe zone.",
+  "start_url": "/",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#26160f",
+  "theme_color": "#331D14"
+}

@@ -43,6 +43,38 @@ export default function App() {
   const [splashProgress, setSplashProgress] = useState(14);
   const [tipIndex, setTipIndex] = useState(0);
   const [armoryWeaponId, setArmoryWeaponId] = useState<WeaponId>(() => loadSaveData().equippedWeapons[0]);
+  const [glbNote, setGlbNote] = useState('');
+  const [customGlbCount, setCustomGlbCount] = useState(0);
+
+  const lockLandscape = () => {
+    try {
+      const ori = screen.orientation as (ScreenOrientation & { lock?: (m: string) => Promise<void> }) | undefined;
+      void ori?.lock?.('landscape')?.catch?.(() => {});
+    } catch {
+      // Orientation lock unsupported in desktop browser or iframe
+    }
+  };
+
+  const handleBulkGlbUpload = async (files: FileList, fallbackKind: 'hero' | 'weapon') => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (files.length === 1) {
+      const ok =
+        fallbackKind === 'hero'
+          ? await engine.loadCustomHeroGlb(files[0])
+          : await engine.loadCustomWeaponGlb(files[0]);
+      setCustomGlbCount(engine.getCustomGlbCount());
+      setGlbNote(ok ? `Saved ${files[0].name} (offline)` : `Could not parse ${files[0].name}`);
+      return;
+    }
+    const res = await engine.importGlbFiles(files);
+    setCustomGlbCount(engine.getCustomGlbCount());
+    if (res.matched.length > 0) {
+      setGlbNote(`Saved ${res.matched.length} GLB model(s)`);
+    } else {
+      setGlbNote('Match filenames (e.g. ak47.glb, blocky_boy_animated.glb)');
+    }
+  };
 
   const updateSave = (updater: (prev: PlayerSaveData) => PlayerSaveData) => {
     setSave((prev) => {
@@ -90,6 +122,8 @@ export default function App() {
       setSplashProgress(100);
       engine.startPlaneDrop(true);
     }
+
+    window.setTimeout(() => setCustomGlbCount(engine.getCustomGlbCount()), 400);
 
     return () => {
       engine.dispose();
@@ -215,7 +249,10 @@ export default function App() {
           save={save}
           onNavigate={navigate}
           onOpenModes={() => navigate('03_mode_select')}
-          onStartPlay={() => engineRef.current?.startMatchmaking()}
+          onStartPlay={() => {
+            lockLandscape();
+            engineRef.current?.startMatchmaking();
+          }}
         />
       )}
 
@@ -226,7 +263,10 @@ export default function App() {
           selectedTeam={save.selectedTeam}
           onSelect={handleSelectMode}
           onClose={() => navigate('02_lobby')}
-          onConfirm={() => engineRef.current?.startMatchmaking()}
+          onConfirm={() => {
+            lockLandscape();
+            engineRef.current?.startMatchmaking();
+          }}
         />
       )}
 
@@ -236,13 +276,22 @@ export default function App() {
           hud={hud}
           onEmote={handleEmote}
           onCancel={() => navigate('02_lobby')}
-          onDeployNow={() => engineRef.current?.startPlaneDrop(false)}
+          onDeployNow={() => {
+            lockLandscape();
+            engineRef.current?.startPlaneDrop(false);
+          }}
         />
       )}
 
       {/* 05 Plane Drop */}
       {activeScreen === '05_plane_drop' && hud && (
-        <PlaneDropOverlay hud={hud} onEject={() => engineRef.current?.ejectFromPlane()} />
+        <PlaneDropOverlay
+          hud={hud}
+          onEject={() => {
+            lockLandscape();
+            engineRef.current?.ejectFromPlane();
+          }}
+        />
       )}
 
       {/* 06 In-Game Combat HUD & 07 2x Scope ADS */}
@@ -267,6 +316,7 @@ export default function App() {
           onTogglePause={() => engineRef.current?.togglePause()}
           onToggleMute={() => handleSettingsChange({ ...save.settings, muted: !save.settings.muted })}
           onMobileMove={(x, y) => engineRef.current?.setMobileMove(x, y)}
+          onLookDelta={(dx, dy) => engineRef.current?.lookByDelta(dx, dy)}
         />
       )}
 
@@ -304,9 +354,10 @@ export default function App() {
           onSelectHero={handleSelectHero}
           onUnlockHero={handleUnlockHero}
           onBack={() => navigate('02_lobby')}
-          onUploadGlb={(f) => {
-            void engineRef.current?.loadCustomHeroGlb(f);
+          onUploadGlb={(files) => {
+            void handleBulkGlbUpload(files, 'hero');
           }}
+          glbNote={glbNote}
         />
       )}
 
@@ -329,9 +380,10 @@ export default function App() {
           onPlayAnim={(a: WeaponAnimId) => engineRef.current?.playShowcaseWeaponAnim(a)}
           onEquipSlot={handleEquipWeapon}
           onBack={() => navigate('02_lobby')}
-          onUploadGlb={(f) => {
-            void engineRef.current?.loadCustomWeaponGlb(f);
+          onUploadGlb={(files) => {
+            void handleBulkGlbUpload(files, 'weapon');
           }}
+          glbNote={glbNote}
         />
       )}
 
@@ -342,6 +394,13 @@ export default function App() {
           onChange={handleSettingsChange}
           onClose={() => navigate('02_lobby')}
           onResetSave={handleResetSave}
+          customGlbCount={customGlbCount}
+          onClearGlbs={() => {
+            void engineRef.current?.clearCustomGlbs().then(() => {
+              setCustomGlbCount(0);
+              setGlbNote('');
+            });
+          }}
         />
       )}
 
@@ -388,6 +447,15 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* Landscape orientation gate on narrow portrait phones */}
+      <div className="portrait-rotate-gate fixed inset-0 z-50 bg-[#26160f] items-center justify-center p-6 text-center">
+        <div className="espresso-modal rounded-2xl p-6 max-w-xs space-y-3 border border-[#CFA055]/60">
+          <div className="font-display text-3xl font-extrabold uppercase text-[#F5CE7A]">Rotate to Landscape</div>
+          <p className="text-xs text-[#FDF3D5]/80">
+            ISLAND ROYALE is built for 16:9 horizontal gameplay. Please turn your device sideways.
+          </p>
+        </div>
+      </div>
     </div>
   );
 }

@@ -14,11 +14,16 @@ import {
 import { audio } from './audio';
 import { buildTropicalIsland, type BuiltIsland } from './island';
 import {
+  clearAllGlbBuffers,
+  loadAllGlbBuffers,
+  saveGlbBuffer,
+} from './glbStore';
+import {
   buildCharacterRig,
   buildDropPlane,
   buildTacticalWall,
   buildWeaponRig,
-  parseGlbFromFile,
+  parseGlbBuffer,
   type AnimatedRig,
 } from './models';
 import {
@@ -231,10 +236,18 @@ export class IslandRoyaleEngine {
   private mouseDown = false;
   private pointerLocked = false;
   private dragLookActive = false;
+  private lookPointerId: number | null = null;
+  private pointerDownX = 0;
+  private pointerDownY = 0;
+  private pointerMoved = false;
   private lastPointerX = 0;
   private lastPointerY = 0;
   private mobileMove = { x: 0, y: 0 };
   private mobileFiring = false;
+
+  // Custom persisted GLB overrides keyed by filename (lowercase)
+  private customGlbBuffers: Record<string, ArrayBuffer> = {};
+  private glbGen = 0;
 
   // Loop
   private frameId = 0;
@@ -302,6 +315,7 @@ export class IslandRoyaleEngine {
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.style.touchAction = 'none';
     this.renderer.domElement.setAttribute('data-testid', 'island-canvas');
     this.container.appendChild(this.renderer.domElement);
 
@@ -409,9 +423,22 @@ export class IslandRoyaleEngine {
     this.scene.add(this.dropPlane);
 
     this.parachuteMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(2.6, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.55),
-      new THREE.MeshStandardMaterial({ color: '#CFA055', roughness: 0.65, side: THREE.DoubleSide })
+      new THREE.SphereGeometry(2.6, 14, 9, 0, Math.PI * 2, 0, Math.PI * 0.55),
+      new THREE.MeshStandardMaterial({ color: '#CFA055', roughness: 0.62, side: THREE.DoubleSide })
     );
+    const cordMat = new THREE.MeshBasicMaterial({ color: '#FDF3D5' });
+    for (const [cx, cz] of [
+      [-1.7, -1.1],
+      [1.7, -1.1],
+      [-1.7, 1.1],
+      [1.7, 1.1],
+    ] as const) {
+      const cord = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 2.35, 4), cordMat);
+      cord.position.set(cx * 0.5, -0.78, cz * 0.5);
+      cord.rotation.z = cx > 0 ? 0.5 : -0.5;
+      cord.rotation.x = cz > 0 ? -0.35 : 0.35;
+      this.parachuteMesh.add(cord);
+    }
     this.parachuteMesh.visible = false;
     this.scene.add(this.parachuteMesh);
 
@@ -439,6 +466,7 @@ export class IslandRoyaleEngine {
 
     this.rebuildPedestalHero(this.selectedCharacterId, 'Idle');
     this.rebuildPedestalWeapon(this.selectedWeaponId);
+    void this.hydrateStoredGlbs();
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(this.container);
@@ -463,6 +491,7 @@ export class IslandRoyaleEngine {
     dom.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerUp);
     dom.addEventListener('contextmenu', this.onContextMenu);
   }
 
@@ -476,6 +505,7 @@ export class IslandRoyaleEngine {
     dom.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerUp);
     dom.removeEventListener('contextmenu', this.onContextMenu);
   }
 
@@ -493,6 +523,7 @@ export class IslandRoyaleEngine {
     this.mouseDown = false;
     this.mobileFiring = false;
     this.dragLookActive = false;
+    this.lookPointerId = null;
     this.pedestalDragActive = false;
   };
 
@@ -504,6 +535,27 @@ export class IslandRoyaleEngine {
   private onContextMenu = (e: MouseEvent): void => {
     e.preventDefault();
   };
+
+  public lookByDelta(dx: number, dy: number): void {
+    if (!this.isCombatScreen() || this.paused) return;
+    const sens = (this.scoped ? this.settings.scopeSensitivity : this.settings.mouseSensitivity) * 0.0042;
+    const inv = this.settings.invertY ? -1 : 1;
+    this.playerYaw -= dx * sens;
+    this.playerPitch = Math.max(-0.85, Math.min(0.75, this.playerPitch - dy * sens * inv));
+  }
+
+  public togglePointerLock(): void {
+    if (document.pointerLockElement === this.renderer.domElement) {
+      document.exitPointerLock?.();
+      return;
+    }
+    try {
+      const promise = this.renderer.domElement.requestPointerLock?.() as unknown as Promise<void> | undefined;
+      promise?.catch?.(() => {});
+    } catch {
+      // Embedded iframe or browser denied pointer lock; drag-look remains active
+    }
+  }
 
   private onPointerDown = (e: PointerEvent): void => {
     audio.unlock();
@@ -519,22 +571,19 @@ export class IslandRoyaleEngine {
       return;
     }
 
-    if (e.button === 0) {
-      this.mouseDown = true;
+    if (e.button === 0 || e.pointerType === 'touch') {
       this.dragLookActive = true;
+      this.lookPointerId = e.pointerId;
+      this.pointerDownX = e.clientX;
+      this.pointerDownY = e.clientY;
+      this.pointerMoved = false;
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
-      // Optional pointer lock on desktop canvas click (safely wrapped)
-      if (!this.pointerLocked && !this.settings.mobileControls && document.pointerLockElement !== this.renderer.domElement) {
-        try {
-          const promise = this.renderer.domElement.requestPointerLock?.() as unknown as Promise<void> | undefined;
-          promise?.catch?.(() => {});
-        } catch {
-          // Pointer lock unsupported or blocked; drag look still works!
+      if (this.pointerLocked) {
+        this.mouseDown = true;
+        if (!this.activeVehicle && !this.inParachute) {
+          this.tryFirePlayer();
         }
-      }
-      if (!this.activeVehicle && !this.inParachute) {
-        this.tryFirePlayer();
       }
     }
   };
@@ -547,25 +596,44 @@ export class IslandRoyaleEngine {
       return;
     }
     if (!this.isCombatScreen() || this.paused) return;
-    const sens = (this.scoped ? this.settings.scopeSensitivity : this.settings.mouseSensitivity) * 0.0028;
-    const inv = this.settings.invertY ? -1 : 1;
 
     if (this.pointerLocked) {
+      const sens = (this.scoped ? this.settings.scopeSensitivity : this.settings.mouseSensitivity) * 0.0028;
+      const inv = this.settings.invertY ? -1 : 1;
       this.playerYaw -= e.movementX * sens;
       this.playerPitch = Math.max(-0.85, Math.min(0.75, this.playerPitch - e.movementY * sens * inv));
-    } else if (this.dragLookActive) {
+    } else if (this.dragLookActive && (this.lookPointerId === null || e.pointerId === this.lookPointerId)) {
       const dx = e.clientX - this.lastPointerX;
       const dy = e.clientY - this.lastPointerY;
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
-      this.playerYaw -= dx * sens * 1.45;
-      this.playerPitch = Math.max(-0.85, Math.min(0.75, this.playerPitch - dy * sens * 1.35 * inv));
+      if (Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY) > 6) {
+        this.pointerMoved = true;
+      }
+      this.lookByDelta(dx * 1.15, dy * 1.08);
     }
   };
 
-  private onPointerUp = (): void => {
+  private onPointerUp = (e: PointerEvent): void => {
+    if (
+      this.dragLookActive &&
+      !this.pointerLocked &&
+      !this.pointerMoved &&
+      e.button === 0 &&
+      e.pointerType !== 'touch' &&
+      this.isCombatScreen() &&
+      !this.paused &&
+      !this.activeVehicle &&
+      !this.inParachute &&
+      (this.lookPointerId === null || e.pointerId === this.lookPointerId)
+    ) {
+      this.tryFirePlayer();
+    }
     this.mouseDown = false;
-    this.dragLookActive = false;
+    if (this.lookPointerId === null || e.pointerId === this.lookPointerId) {
+      this.dragLookActive = false;
+      this.lookPointerId = null;
+    }
     this.pedestalDragActive = false;
   };
 
@@ -642,6 +710,8 @@ export class IslandRoyaleEngine {
       this.assignWeaponToActiveSlot('desert_eagle');
     } else if (code === 'KeyV') {
       this.toggleScope();
+    } else if (code === 'KeyL') {
+      this.togglePointerLock();
     }
   };
 
@@ -682,9 +752,10 @@ export class IslandRoyaleEngine {
       this.dropPlane.visible = true;
     } else {
       this.pedestalGroup.visible = false;
-      this.dropPlane.visible = false;
+      this.dropPlane.visible = this.inParachute;
+      this.parachuteMesh.visible = this.inParachute;
       this.viewWeaponRig.root.visible = !this.activeVehicle && !this.inParachute && !this.scoped;
-      this.playerRig.root.visible = false;
+      this.playerRig.root.visible = this.inParachute;
     }
     this.syncBodyDataset();
     this.emitHud();
@@ -713,10 +784,7 @@ export class IslandRoyaleEngine {
   public selectCharacter(characterId: string): void {
     this.selectedCharacterId = characterId;
     this.rebuildPedestalHero(characterId, this.activeEmote);
-    this.scene.remove(this.playerRig.root);
-    this.playerRig = buildCharacterRig(getCharacterById(characterId), !this.isSoftwareGl);
-    this.playerRig.root.visible = false;
-    this.scene.add(this.playerRig.root);
+    this.rebuildPlayerRig(characterId);
     this.emitHud();
   }
 
@@ -759,13 +827,18 @@ export class IslandRoyaleEngine {
   }
 
   public async loadCustomHeroGlb(file: File): Promise<boolean> {
+    const res = await this.importGlbFiles([file]);
+    if (res.matched.length > 0) return true;
     try {
-      const rig = await parseGlbFromFile<EmoteId>(file, ['Idle', 'Walk', 'Talk', 'Wave'], 1.95);
-      if (this.pedestalHero) this.pedestalGroup.remove(this.pedestalHero.root);
-      this.pedestalHero = rig;
-      rig.root.position.y = 0.42;
-      this.pedestalGroup.add(rig.root);
-      this.showAnnouncement('Custom hero GLB loaded');
+      const buf = await file.arrayBuffer();
+      const ch = getCharacterById(this.selectedCharacterId);
+      const key = ch.glbFile.toLowerCase();
+      this.customGlbBuffers[key] = buf;
+      void saveGlbBuffer(key, buf).catch(() => {});
+      this.glbGen += 1;
+      await this.rebuildPedestalHero(this.selectedCharacterId, this.activeEmote);
+      await this.rebuildPlayerRig(this.selectedCharacterId);
+      this.showAnnouncement(`Loaded ${file.name} as ${ch.name}`);
       return true;
     } catch {
       this.showAnnouncement('Could not parse hero GLB');
@@ -774,17 +847,90 @@ export class IslandRoyaleEngine {
   }
 
   public async loadCustomWeaponGlb(file: File): Promise<boolean> {
+    const res = await this.importGlbFiles([file]);
+    if (res.matched.length > 0) return true;
     try {
-      const rig = await parseGlbFromFile<WeaponAnimId>(file, ['Idle', 'Shoot', 'Reload', 'Inspect'], 0.8);
-      if (this.pedestalWeapon) this.pedestalGroup.remove(this.pedestalWeapon.root);
-      this.pedestalWeapon = rig;
-      rig.root.position.set(0, 1.35, 0);
-      this.pedestalGroup.add(rig.root);
-      this.showAnnouncement('Custom weapon GLB loaded');
+      const buf = await file.arrayBuffer();
+      const w = WEAPON_MAP[this.selectedWeaponId];
+      const key = w.glbFile.toLowerCase();
+      this.customGlbBuffers[key] = buf;
+      void saveGlbBuffer(key, buf).catch(() => {});
+      this.glbGen += 1;
+      await this.rebuildPedestalWeapon(this.selectedWeaponId);
+      await this.rebuildViewWeapon();
+      this.showAnnouncement(`Loaded ${file.name} as ${w.name}`);
       return true;
     } catch {
       this.showAnnouncement('Could not parse weapon GLB');
       return false;
+    }
+  }
+
+  public async importGlbFiles(files: FileList | File[]): Promise<{ matched: string[]; unmatched: string[] }> {
+    const matched: string[] = [];
+    const unmatched: string[] = [];
+    const knownFiles = new Set<string>([
+      ...CHARACTERS.map((c) => c.glbFile.toLowerCase()),
+      ...WEAPONS.map((w) => w.glbFile.toLowerCase()),
+    ]);
+
+    for (const file of Array.from(files)) {
+      const low = file.name.toLowerCase();
+      if (!knownFiles.has(low)) {
+        unmatched.push(file.name);
+        continue;
+      }
+      try {
+        const buf = await file.arrayBuffer();
+        this.customGlbBuffers[low] = buf;
+        await saveGlbBuffer(low, buf).catch(() => {});
+        matched.push(file.name);
+      } catch {
+        unmatched.push(file.name);
+      }
+    }
+
+    if (matched.length > 0) {
+      this.glbGen += 1;
+      await this.rebuildPedestalHero(this.selectedCharacterId, this.activeEmote);
+      await this.rebuildPlayerRig(this.selectedCharacterId);
+      await this.rebuildPedestalWeapon(this.selectedWeaponId);
+      await this.rebuildViewWeapon();
+      this.showAnnouncement(`Loaded ${matched.length} custom GLB model${matched.length === 1 ? '' : 's'}`);
+    }
+    return { matched, unmatched };
+  }
+
+  public async clearCustomGlbs(): Promise<void> {
+    this.customGlbBuffers = {};
+    this.glbGen += 1;
+    await clearAllGlbBuffers().catch(() => {});
+    this.rebuildPedestalHero(this.selectedCharacterId, this.activeEmote);
+    this.rebuildPlayerRig(this.selectedCharacterId);
+    this.rebuildPedestalWeapon(this.selectedWeaponId);
+    this.rebuildViewWeapon();
+    this.showAnnouncement('Reset to default built-in models');
+  }
+
+  public getCustomGlbCount(): number {
+    return Object.keys(this.customGlbBuffers).length;
+  }
+
+  private async hydrateStoredGlbs(): Promise<void> {
+    try {
+      const stored = await loadAllGlbBuffers();
+      const entries = Object.entries(stored);
+      if (entries.length === 0 || this.disposed) return;
+      for (const [k, buf] of entries) {
+        this.customGlbBuffers[k.toLowerCase()] = buf;
+      }
+      this.glbGen += 1;
+      this.rebuildPedestalHero(this.selectedCharacterId, this.activeEmote);
+      this.rebuildPlayerRig(this.selectedCharacterId);
+      this.rebuildPedestalWeapon(this.selectedWeaponId);
+      this.rebuildViewWeapon();
+    } catch {
+      // IndexedDB unavailable in restricted mode
     }
   }
 
@@ -811,7 +957,7 @@ export class IslandRoyaleEngine {
       this.showAnnouncement('Drop clear — secure the golden safe zone');
       return;
     }
-    this.planeProgress = 0;
+    this.planeProgress = 0.14;
     this.setScreen('05_plane_drop');
     this.showAnnouncement('Boarded transport — choose your drop point');
   }
@@ -822,18 +968,34 @@ export class IslandRoyaleEngine {
     audio.playClick();
     const px = THREE.MathUtils.lerp(this.planePath.startX, this.planePath.endX, this.planeProgress);
     const pz = THREE.MathUtils.lerp(this.planePath.startZ, this.planePath.endZ, this.planeProgress);
-    // Clamp slightly inward so players always land on the sunlit island
-    const d = Math.hypot(px, pz);
-    const clampScale = d > 68 ? 68 / d : 1;
-    this.playerX = px * clampScale;
-    this.playerZ = pz * clampScale;
-    this.playerY = 48;
-    this.playerVy = -9.5;
+    const heading = Math.atan2(this.planePath.endX - this.planePath.startX, this.planePath.endZ - this.planePath.startZ);
+    const dirX = Math.sin(heading);
+    const dirZ = Math.cos(heading);
+    // Drop slightly behind & below the plane's tail so the plane flies visibly ahead overhead
+    const rawX = px - dirX * 9;
+    const rawZ = pz - dirZ * 9;
+    const d = Math.hypot(rawX, rawZ);
+    const clampScale = d > 62 ? 62 / d : 1;
+    const safeSpot = resolveCircleCollisions(rawX * clampScale, rawZ * clampScale, 1.4, this.island.colliders);
+    this.playerX = safeSpot.x;
+    this.playerZ = safeSpot.z;
+    this.playerY = 46;
+    this.playerVy = -8.2;
+    this.playerYaw = heading + Math.PI;
+    this.playerPitch = -0.25;
     this.inParachute = true;
     this.onGround = false;
+    this.scoped = false;
+    this.dropPlane.visible = true;
     this.parachuteMesh.visible = true;
+    this.playerRig.root.visible = true;
+    this.playerRig.play('Walk', 0.15);
+    this.viewWeaponRig.root.visible = false;
+    // Immediately snap camera behind the hero on eject so there is zero frame clipping the wing
+    this.camera.position.set(this.playerX - dirX * 8.5, this.playerY + 3.6, this.playerZ - dirZ * 8.5);
+    this.camera.lookAt(this.playerX + dirX * 4, this.playerY + 1.8, this.playerZ + dirZ * 4);
     this.setScreen('06_combat');
-    this.showAnnouncement('Chute deployed — steering toward land');
+    this.showAnnouncement('Ejected from plane — steer with joystick or WASD');
   }
 
   public togglePause(): void {
@@ -1276,31 +1438,103 @@ export class IslandRoyaleEngine {
     if (this.pedestalHero) {
       this.pedestalGroup.remove(this.pedestalHero.root);
     }
-    const rig = buildCharacterRig(getCharacterById(characterId), !this.isSoftwareGl);
+    const ch = getCharacterById(characterId);
+    const rig = buildCharacterRig(ch, !this.isSoftwareGl);
     rig.root.position.set(0, 0.42, 0);
     rig.play(emote, 0.05);
     this.pedestalHero = rig;
     this.pedestalGroup.add(rig.root);
+
+    const buf = this.customGlbBuffers[ch.glbFile.toLowerCase()];
+    if (buf) {
+      const gen = this.glbGen;
+      void parseGlbBuffer<EmoteId>(buf, ['Idle', 'Walk', 'Talk', 'Wave'], 1.95)
+        .then((custom) => {
+          if (this.disposed || this.glbGen !== gen || this.selectedCharacterId !== characterId) return;
+          if (this.pedestalHero) this.pedestalGroup.remove(this.pedestalHero.root);
+          custom.root.position.set(0, 0.42, 0);
+          custom.play(this.activeEmote, 0.05);
+          this.pedestalHero = custom;
+          this.pedestalGroup.add(custom.root);
+        })
+        .catch(() => {});
+    }
+  }
+
+  private rebuildPlayerRig(characterId: string): void {
+    const ch = getCharacterById(characterId);
+    this.scene.remove(this.playerRig.root);
+    this.playerRig = buildCharacterRig(ch, !this.isSoftwareGl);
+    this.playerRig.root.visible = this.inParachute;
+    this.scene.add(this.playerRig.root);
+
+    const buf = this.customGlbBuffers[ch.glbFile.toLowerCase()];
+    if (buf) {
+      const gen = this.glbGen;
+      void parseGlbBuffer<EmoteId>(buf, ['Idle', 'Walk', 'Talk', 'Wave'], 1.95)
+        .then((custom) => {
+          if (this.disposed || this.glbGen !== gen || this.selectedCharacterId !== characterId) return;
+          this.scene.remove(this.playerRig.root);
+          custom.root.visible = this.inParachute;
+          this.playerRig = custom;
+          this.scene.add(custom.root);
+        })
+        .catch(() => {});
+    }
   }
 
   private rebuildPedestalWeapon(weaponId: WeaponId): void {
     if (this.pedestalWeapon) {
       this.pedestalGroup.remove(this.pedestalWeapon.root);
     }
+    const def = WEAPON_MAP[weaponId];
     const rig = buildWeaponRig(weaponId, !this.isSoftwareGl);
     rig.root.position.set(0, 1.38, 0);
     rig.root.scale.setScalar(1.95);
     rig.root.rotation.y = Math.PI / 2;
     this.pedestalWeapon = rig;
     this.pedestalGroup.add(rig.root);
+
+    const buf = this.customGlbBuffers[def.glbFile.toLowerCase()];
+    if (buf) {
+      const gen = this.glbGen;
+      void parseGlbBuffer<WeaponAnimId>(buf, ['Idle', 'Shoot', 'Reload', 'Inspect'], 0.8)
+        .then((custom) => {
+          if (this.disposed || this.glbGen !== gen || this.selectedWeaponId !== weaponId) return;
+          if (this.pedestalWeapon) this.pedestalGroup.remove(this.pedestalWeapon.root);
+          custom.root.position.set(0, 1.38, 0);
+          custom.root.scale.setScalar(1.25);
+          custom.play(this.activeWeaponInspect, 0.1);
+          this.pedestalWeapon = custom;
+          this.pedestalGroup.add(custom.root);
+        })
+        .catch(() => {});
+    }
   }
 
   private rebuildViewWeapon(): void {
+    const weaponId = this.weapons[this.activeSlot].weaponId;
+    const def = WEAPON_MAP[weaponId];
     this.scene.remove(this.viewWeaponRig.root);
-    this.viewWeaponRig = buildWeaponRig(this.weapons[this.activeSlot].weaponId, false);
+    this.viewWeaponRig = buildWeaponRig(weaponId, false);
     this.viewWeaponRig.root.scale.setScalar(0.45);
     this.viewWeaponRig.root.visible = this.isCombatScreen() && !this.scoped && !this.activeVehicle && !this.inParachute;
     this.scene.add(this.viewWeaponRig.root);
+
+    const buf = this.customGlbBuffers[def.glbFile.toLowerCase()];
+    if (buf) {
+      const gen = this.glbGen;
+      void parseGlbBuffer<WeaponAnimId>(buf, ['Idle', 'Shoot', 'Reload', 'Inspect'], 0.48)
+        .then((custom) => {
+          if (this.disposed || this.glbGen !== gen || this.weapons[this.activeSlot].weaponId !== weaponId) return;
+          this.scene.remove(this.viewWeaponRig.root);
+          custom.root.scale.setScalar(0.65);
+          custom.root.visible = this.isCombatScreen() && !this.scoped && !this.activeVehicle && !this.inParachute;
+          this.viewWeaponRig = custom;
+          this.scene.add(custom.root);
+        })
+        .catch(() => {});
+    }
   }
 
   // --- Combat & Firing ---
@@ -1783,13 +2017,19 @@ export class IslandRoyaleEngine {
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, boost ? 74 : 66, 6, rawDt);
       this.camera.updateProjectionMatrix();
     } else {
+      // Smooth keyboard camera rotation (ArrowLeft/ArrowRight) for laptops & touchpads
+      const yawTurn = (this.keys.has('ArrowLeft') ? 1 : 0) - (this.keys.has('ArrowRight') ? 1 : 0);
+      if (yawTurn !== 0) {
+        this.playerYaw += yawTurn * 2.15 * simDt;
+      }
+
       const moveForward =
         (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
         (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0) -
         this.mobileMove.y;
       const moveRight =
-        (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
-        (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0) +
+        (this.keys.has('KeyD') ? 1 : 0) -
+        (this.keys.has('KeyA') ? 1 : 0) +
         this.mobileMove.x;
 
       const fx = -Math.sin(this.playerYaw);
@@ -1823,15 +2063,43 @@ export class IslandRoyaleEngine {
 
       const floorY = groundHeightAt(this.playerX, this.playerZ);
       if (this.inParachute) {
+        // Keep transport plane flying off ahead and above the dropping hero
+        this.planeProgress = Math.min(1.4, this.planeProgress + simDt * 0.085);
+        const plX = THREE.MathUtils.lerp(this.planePath.startX, this.planePath.endX, this.planeProgress);
+        const plZ = THREE.MathUtils.lerp(this.planePath.startZ, this.planePath.endZ, this.planeProgress);
+        this.dropPlane.visible = this.planeProgress < 1.35;
+        this.dropPlane.position.set(plX, 58, plZ);
+        this.dropPlane.rotation.y = Math.atan2(
+          this.planePath.endX - this.planePath.startX,
+          this.planePath.endZ - this.planePath.startZ
+        );
+
         this.playerY += -8.8 * simDt;
-        this.parachuteMesh.position.set(this.playerX, this.playerY + 2.6, this.playerZ);
+        this.playerRig.root.visible = true;
+        this.playerRig.root.position.set(this.playerX, this.playerY, this.playerZ);
+        this.playerRig.root.rotation.y = this.playerYaw + Math.PI;
+        this.playerRig.play(mag > 0.15 ? 'Walk' : 'Idle', 0.15);
+        this.playerRig.mixer.update(rawDt);
+
+        this.parachuteMesh.visible = true;
+        this.parachuteMesh.position.set(this.playerX, this.playerY + 2.85, this.playerZ);
+        this.parachuteMesh.rotation.y = this.playerYaw;
+        this.parachuteMesh.rotation.z = THREE.MathUtils.damp(this.parachuteMesh.rotation.z, -moveRight * 0.18, 6, rawDt);
+
         if (this.playerY <= floorY) {
-          this.playerY = floorY;
+          const landing = resolveCircleCollisions(this.playerX, this.playerZ, 0.9, allColliders);
+          this.playerX = landing.x;
+          this.playerZ = landing.z;
+          this.playerY = groundHeightAt(this.playerX, this.playerZ);
+          this.playerPitch = -0.04;
           this.inParachute = false;
           this.onGround = true;
+          this.dropPlane.visible = false;
           this.parachuteMesh.visible = false;
+          this.playerRig.root.visible = false;
           this.viewWeaponRig.root.visible = !this.scoped;
-          this.spawnBurst(this.playerX, floorY + 0.2, this.playerZ, 10, '#E3C88B', 4);
+          this.spawnBurst(this.playerX, this.playerY + 0.2, this.playerZ, 10, '#E3C88B', 4);
+          this.showAnnouncement('Touchdown — loot & survive!');
         }
       } else {
         this.playerVy -= 22.0 * simDt;
@@ -1860,42 +2128,56 @@ export class IslandRoyaleEngine {
         }
       }
 
-      // Camera eye height + trauma shake
-      const eyeH = this.stance === 'prone' ? 0.72 : this.stance === 'crouch' ? 1.25 : 1.78;
-      const shake = this.trauma * this.trauma * 0.045;
-      const bob = !this.inParachute && this.onGround && mag > 0.1 ? Math.sin(this.elapsed * 10) * 0.045 : 0;
+      if (this.inParachute) {
+        // 3rd-person trailing camera so player sees their hero dropping cleanly below the plane under the golden chute
+        const dist = 8.4;
+        const camX = this.playerX + Math.sin(this.playerYaw) * dist;
+        const camZ = this.playerZ + Math.cos(this.playerYaw) * dist;
+        const camY = this.playerY + 3.6 + Math.max(0, -this.playerPitch) * 2.2;
+        this.camera.position.lerp(_vecA.set(camX, camY, camZ), 1 - Math.exp(-9 * rawDt));
+        this.camera.lookAt(this.playerX, this.playerY + 1.8, this.playerZ);
+        if (Math.abs(this.camera.fov - 68) > 0.2) {
+          this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 68, 8, rawDt);
+          this.camera.updateProjectionMatrix();
+        }
+      } else {
+        // Camera eye height + trauma shake
+        const eyeH = this.stance === 'prone' ? 0.72 : this.stance === 'crouch' ? 1.25 : 1.78;
+        const shake = this.trauma * this.trauma * 0.045;
+        const bob = this.onGround && mag > 0.1 ? Math.sin(this.elapsed * 10) * 0.045 : 0;
 
-      this.camera.position.set(
-        this.playerX + (Math.random() - 0.5) * shake,
-        this.playerY + eyeH + bob + (Math.random() - 0.5) * shake,
-        this.playerZ + (Math.random() - 0.5) * shake
-      );
-      this.camera.rotation.order = 'YXZ';
-      this.camera.rotation.set(
-        this.playerPitch + (Math.random() - 0.5) * shake * 0.8,
-        this.playerYaw + (Math.random() - 0.5) * shake * 0.8,
-        0
-      );
+        this.camera.position.set(
+          this.playerX + (Math.random() - 0.5) * shake,
+          this.playerY + eyeH + bob + (Math.random() - 0.5) * shake,
+          this.playerZ + (Math.random() - 0.5) * shake
+        );
+        this.camera.rotation.order = 'YXZ';
+        this.camera.rotation.set(
+          this.playerPitch + (Math.random() - 0.5) * shake * 0.8,
+          this.playerYaw + (Math.random() - 0.5) * shake * 0.8,
+          0
+        );
 
-      const targetFov = this.scoped ? WEAPON_MAP[this.weapons[this.activeSlot].weaponId].zoomFov : this.keys.has('ShiftLeft') && mag > 0.1 ? 68 : 62;
-      if (Math.abs(this.camera.fov - targetFov) > 0.2) {
-        this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 12, rawDt);
-        this.camera.updateProjectionMatrix();
+        const targetFov = this.scoped ? WEAPON_MAP[this.weapons[this.activeSlot].weaponId].zoomFov : this.keys.has('ShiftLeft') && mag > 0.1 ? 68 : 62;
+        if (Math.abs(this.camera.fov - targetFov) > 0.2) {
+          this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 12, rawDt);
+          this.camera.updateProjectionMatrix();
+        }
+
+        // Position viewmodel weapon nicely in lower-right foreground aiming toward crosshair
+        this.viewWeaponRig.mixer.update(rawDt);
+        const fwd = _vecA.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+        const rgt = _vecB.set(1, 0, 0).applyQuaternion(this.camera.quaternion);
+        const up = _vecC.set(0, 1, 0).applyQuaternion(this.camera.quaternion);
+        this.viewWeaponRig.root.position
+          .copy(this.camera.position)
+          .addScaledVector(fwd, 0.78)
+          .addScaledVector(rgt, 0.27)
+          .addScaledVector(up, -0.23 + bob * 0.55);
+        this.viewWeaponRig.root.quaternion.copy(this.camera.quaternion);
+        this.viewWeaponRig.root.rotateY(Math.PI + 0.04);
+        this.viewWeaponRig.root.rotateX(0.03);
       }
-
-      // Position viewmodel weapon nicely in lower-right foreground aiming toward crosshair
-      this.viewWeaponRig.mixer.update(rawDt);
-      const fwd = _vecA.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
-      const rgt = _vecB.set(1, 0, 0).applyQuaternion(this.camera.quaternion);
-      const up = _vecC.set(0, 1, 0).applyQuaternion(this.camera.quaternion);
-      this.viewWeaponRig.root.position
-        .copy(this.camera.position)
-        .addScaledVector(fwd, 0.78)
-        .addScaledVector(rgt, 0.27)
-        .addScaledVector(up, -0.23 + bob * 0.55);
-      this.viewWeaponRig.root.quaternion.copy(this.camera.quaternion);
-      this.viewWeaponRig.root.rotateY(Math.PI + 0.04);
-      this.viewWeaponRig.root.rotateX(0.03);
     }
 
     // Gently spin loot pickups
